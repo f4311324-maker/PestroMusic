@@ -1,120 +1,231 @@
-name: Build Pestro Music APK
+name: Pestro Music Android APK
 
 on:
-  push:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
 
 concurrency:
-  group: pestro-apk-${{ github.ref }}
-  cancel-in-progress: true
+  group: pestro-music-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-android:
-    name: Build Android debug APK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    name: Build installable Pestro Music APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
-          submodules: recursive
           persist-credentials: false
 
-      - name: Find project or extract source ZIP
-        id: source
+      - name: Find Android project folder
+        id: project
         shell: bash
         run: |
           set -euo pipefail
-          workspace="$GITHUB_WORKSPACE"
-          project=""
 
-          # Preferred: project files are committed at the repository root.
-          if [[ -f "$workspace/gradlew" && -f "$workspace/settings.gradle.kts" ]]; then
-            project="$workspace"
-          else
-            # ZIP-only repositories are supported too. Prefer the Pestro source archive by name.
-            zip_file=""
-            while IFS= read -r candidate; do
-              zip_file="$candidate"
-              if [[ "$(basename "$candidate")" == Pestro-Music-Android-source.zip ]]; then
-                break
-              fi
-            done < <(find "$workspace" -maxdepth 2 -type f -iname '*.zip' -not -path '*/.git/*' | sort)
+          candidates=(
+            "$GITHUB_WORKSPACE"
+            "$GITHUB_WORKSPACE/PestroMusic"
+            "$GITHUB_WORKSPACE/Metrolist-main"
+            "$GITHUB_WORKSPACE/Metrolist"
+          )
 
-            if [[ -z "$zip_file" ]]; then
-              echo "Could not find gradlew/settings.gradle.kts at repository root or a source ZIP." >&2
-              echo "Upload the extracted project files, or add Pestro-Music-Android-source.zip to the repository." >&2
-              exit 1
+          project_dir=""
+          for candidate in "${candidates[@]}"; do
+            if [[ -f "$candidate/settings.gradle.kts" && \
+                  -f "$candidate/gradlew" && \
+                  -f "$candidate/androidApp/build.gradle.kts" ]]; then
+              project_dir="$candidate"
+              break
             fi
+          done
 
-            extract_dir="$RUNNER_TEMP/pestro-source"
-            mkdir -p "$extract_dir"
-            unzip -q "$zip_file" -d "$extract_dir"
-            project="$(find "$extract_dir" -maxdepth 6 -type f -name gradlew -print -quit | xargs -r dirname)"
-          fi
-
-          if [[ -z "$project" || ! -f "$project/settings.gradle.kts" ]]; then
-            echo "The source archive does not contain a Gradle project with settings.gradle.kts." >&2
+          if [[ -z "$project_dir" ]]; then
+            echo "Android project not found. Extract the ZIP and upload the project files, including settings.gradle.kts and gradlew." >&2
             exit 1
           fi
 
-          chmod +x "$project/gradlew"
-          echo "project_dir=$project" >> "$GITHUB_OUTPUT"
-          echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
-          echo "Using Android project at: $project"
-
-      - name: Restore submodule sources when building from a ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # A ZIP does not preserve Git submodule gitlinks. Normal Git checkouts already populate
-          # these folders; clone only when the corresponding source files are absent.
-          if ! find "$PROJECT_DIR/metroproto" -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .; then
-            rm -rf "$PROJECT_DIR/metroproto"
-            git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git "$PROJECT_DIR/metroproto"
+          relative_dir="${project_dir#"$GITHUB_WORKSPACE"/}"
+          if [[ "$project_dir" == "$GITHUB_WORKSPACE" ]]; then
+            relative_dir="."
           fi
 
-          if [[ ! -f "$PROJECT_DIR/opusDecoder/src/main/jni/libopus/CMakeLists.txt" ]]; then
-            rm -rf "$PROJECT_DIR/opusDecoder/src/main/jni/libopus"
-            mkdir -p "$PROJECT_DIR/opusDecoder/src/main/jni"
-            git clone --depth 1 https://github.com/xiph/opus.git "$PROJECT_DIR/opusDecoder/src/main/jni/libopus"
-          fi
+          echo "dir=$relative_dir" >> "$GITHUB_OUTPUT"
+          echo "Using Android project directory: $relative_dir"
 
       - name: Set up Java 25
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "25"
+          java-version: '25'
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
-      - name: Install Android platform tools
-        shell: bash
-        run: android --sdk="$ANDROID_HOME" --no-metrics sdk install platform-tools < <(yes)
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build standard debug APK
-        working-directory: ${{ steps.source.outputs.project_dir }}
+      - name: Install Android SDK Platform 37.2
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :androidApp:assembleStandardDebug \
+          android --sdk="$ANDROID_HOME" --no-metrics sdk install \
+            platform-tools \
+            build-tools/36.0.0 \
+            platforms/android-35 \
+            platforms/android-37.2 < <(yes)
+
+      # The custom ZIP does not contain Git submodule contents. Restore them here.
+      # libopus is pinned to the revision declared by opusDecoder/src/main/jni/CMakeLists.txt.
+      - name: Restore source dependencies omitted from ZIP
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -s metroproto/listentogether.proto ]]; then
+            rm -rf metroproto
+            git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git metroproto
+          fi
+
+          LIBOPUS_DIR="opusDecoder/src/main/jni/libopus"
+          if [[ ! -f "$LIBOPUS_DIR/CMakeLists.txt" ]]; then
+            rm -rf "$LIBOPUS_DIR"
+            mkdir -p "$(dirname "$LIBOPUS_DIR")"
+            git clone --filter=blob:none https://github.com/xiph/opus.git "$LIBOPUS_DIR"
+            git -C "$LIBOPUS_DIR" checkout --detach 8b2545e
+          fi
+
+      # Release signing is configured automatically. Without repository secrets,
+      # this run generates a temporary key so the APK can still be installed.
+      - name: Prepare APK signing key
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PESTRO_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.PESTRO_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.PESTRO_KEY_ALIAS }}
+          KEY_PASSWORD_SECRET: ${{ secrets.PESTRO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE_PATH="$RUNNER_TEMP/pestro-release.p12"
+
+          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
+            [[ -n "${KEYSTORE_PASSWORD_SECRET:-}" ]] || { echo "PESTRO_KEYSTORE_PASSWORD secret is missing." >&2; exit 1; }
+            [[ -n "${KEY_ALIAS_SECRET:-}" ]] || { echo "PESTRO_KEY_ALIAS secret is missing." >&2; exit 1; }
+
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            KEYSTORE_PASSWORD="$KEYSTORE_PASSWORD_SECRET"
+            KEY_ALIAS="$KEY_ALIAS_SECRET"
+            KEY_PASSWORD="${KEY_PASSWORD_SECRET:-$KEYSTORE_PASSWORD_SECRET}"
+            SIGNING_MODE="persistent"
+          else
+            KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+            KEY_ALIAS="pestro"
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 3072 \
+              -validity 10000 \
+              -dname "CN=Pestro Music, O=Pestro, C=TR" \
+              -noprompt
+            SIGNING_MODE="temporary"
+          fi
+
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+            echo "PESTRO_SIGNING_MODE=$SIGNING_MODE"
+          } >> "$GITHUB_ENV"
+
+          echo "mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
+
+      - name: Build Pestro Music FOSS release APK
+        id: build
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+
+          ./gradlew \
+            :androidApp:assembleFossRelease \
             --no-daemon \
+            --no-configuration-cache \
             --stacktrace \
             --max-workers=2
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+          APP_VERSION="$(awk -F= '$1 == "appVersion" { print $2; exit }' gradle.properties)"
+          [[ -n "$APP_VERSION" ]] || { echo "appVersion was not found in gradle.properties." >&2; exit 1; }
+          echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Collect and verify APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          APK_DIR="androidApp/build/outputs/apk/foss/release"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST_DIR"
+
+          python3 scripts/collect_android_apks.py \
+            "$APK_DIR" "$DIST_DIR" "$APP_VERSION" foss
+
+          mv "$DIST_DIR/Metrolist-foss.apk" "$GITHUB_WORKSPACE/Pestro-Music.apk"
+
+          APK_SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)"
+          [[ -x "$APK_SIGNER" ]] || { echo "Android apksigner tool was not found." >&2; exit 1; }
+          "$APK_SIGNER" verify --verbose --print-certs "$GITHUB_WORKSPACE/Pestro-Music.apk"
+
+      - name: Write build summary
+        if: success()
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.build.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          {
+            echo "## Pestro Music APK is ready"
+            echo
+            echo "- App: Pestro Music"
+            echo "- Package ID: com.pestro.music"
+            echo "- Version: $APP_VERSION"
+            echo "- Build: FOSS release"
+            if [[ "$SIGNING_MODE" == "persistent" ]]; then
+              echo "- Signing: persistent repository keystore"
+            else
+              echo "- Signing: temporary key for this run"
+              echo "- Note: a later build signed with a different key cannot update this installation; uninstall the old APK first or configure the PESTRO_KEYSTORE_* repository secrets."
+            fi
+            echo
+            echo "Download Pestro-Music.apk from the Artifacts section of this workflow run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pestro Music APK
+        uses: actions/upload-artifact@v7
         with:
-          name: Pestro-Music-Android-debug-${{ github.run_number }}
-          path: ${{ steps.source.outputs.project_dir }}/androidApp/build/outputs/apk/standard/debug/*.apk
+          name: Pestro-Music-APK
+          path: Pestro-Music.apk
           if-no-files-found: error
           retention-days: 14
