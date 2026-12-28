@@ -1,44 +1,121 @@
 name: Build Pestro Music APK
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pestro-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-apk:
-    runs-on: ubuntu-latest
+  build-android:
+    name: Build Android debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
     steps:
-      - name: Dosyalari al
+      - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
 
-      - name: ZIP ac
-        run: unzip -q Pestro-Music-Source.zip
-
-      - name: Eksik kutuphaneleri indir
-        working-directory: Pestro-Music
+      - name: Find project or extract source ZIP
+        id: source
+        shell: bash
         run: |
-          rm -rf opusDecoder/src/main/jni/libopus metroproto
-          git clone --depth 1 https://github.com/xiph/opus.git opusDecoder/src/main/jni/libopus
-          git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git metroproto
+          set -euo pipefail
+          workspace="$GITHUB_WORKSPACE"
+          project=""
 
-      - name: Java 25 kur
-        uses: actions/setup-java@v5
+          # Preferred: project files are committed at the repository root.
+          if [[ -f "$workspace/gradlew" && -f "$workspace/settings.gradle.kts" ]]; then
+            project="$workspace"
+          else
+            # ZIP-only repositories are supported too. Prefer the Pestro source archive by name.
+            zip_file=""
+            while IFS= read -r candidate; do
+              zip_file="$candidate"
+              if [[ "$(basename "$candidate")" == Pestro-Music-Android-source.zip ]]; then
+                break
+              fi
+            done < <(find "$workspace" -maxdepth 2 -type f -iname '*.zip' -not -path '*/.git/*' | sort)
+
+            if [[ -z "$zip_file" ]]; then
+              echo "Could not find gradlew/settings.gradle.kts at repository root or a source ZIP." >&2
+              echo "Upload the extracted project files, or add Pestro-Music-Android-source.zip to the repository." >&2
+              exit 1
+            fi
+
+            extract_dir="$RUNNER_TEMP/pestro-source"
+            mkdir -p "$extract_dir"
+            unzip -q "$zip_file" -d "$extract_dir"
+            project="$(find "$extract_dir" -maxdepth 6 -type f -name gradlew -print -quit | xargs -r dirname)"
+          fi
+
+          if [[ -z "$project" || ! -f "$project/settings.gradle.kts" ]]; then
+            echo "The source archive does not contain a Gradle project with settings.gradle.kts." >&2
+            exit 1
+          fi
+
+          chmod +x "$project/gradlew"
+          echo "project_dir=$project" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
+          echo "Using Android project at: $project"
+
+      - name: Restore submodule sources when building from a ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # A ZIP does not preserve Git submodule gitlinks. Normal Git checkouts already populate
+          # these folders; clone only when the corresponding source files are absent.
+          if ! find "$PROJECT_DIR/metroproto" -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .; then
+            rm -rf "$PROJECT_DIR/metroproto"
+            git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git "$PROJECT_DIR/metroproto"
+          fi
+
+          if [[ ! -f "$PROJECT_DIR/opusDecoder/src/main/jni/libopus/CMakeLists.txt" ]]; then
+            rm -rf "$PROJECT_DIR/opusDecoder/src/main/jni/libopus"
+            mkdir -p "$PROJECT_DIR/opusDecoder/src/main/jni"
+            git clone --depth 1 https://github.com/xiph/opus.git "$PROJECT_DIR/opusDecoder/src/main/jni/libopus"
+          fi
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: "25"
+          cache: gradle
 
-      - name: Android SDK kur
-        uses: android-actions/setup-android@v4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: APK derle
-        working-directory: Pestro-Music
+      - name: Install Android platform tools
+        shell: bash
+        run: android --sdk="$ANDROID_HOME" --no-metrics sdk install platform-tools < <(yes)
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build standard debug APK
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
         run: |
-          chmod +x gradlew
-          ./gradlew :androidApp:assembleStandardDebug --stacktrace
+          set -euo pipefail
+          ./gradlew :androidApp:assembleStandardDebug \
+            --no-daemon \
+            --stacktrace \
+            --max-workers=2
 
-      - name: APK yukle
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Pestro-Music-APK
-          path: Pestro-Music/androidApp/build/outputs/apk/standard/debug/*.apk
+          name: Pestro-Music-Android-debug-${{ github.run_number }}
+          path: ${{ steps.source.outputs.project_dir }}/androidApp/build/outputs/apk/standard/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
