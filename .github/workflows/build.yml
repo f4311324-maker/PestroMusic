@@ -15,6 +15,13 @@ jobs:
       - name: ZIP ac
         run: unzip -q Pestro-Music-Source.zip
 
+      - name: Eksik kutuphaneleri indir
+        working-directory: Pestro-Music
+        run: |
+          rm -rf opusDecoder/src/main/jni/libopus metroproto
+          git clone --depth 1 https://github.com/xiph/opus.git opusDecoder/src/main/jni/libopus
+          git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git metroproto
+
       - name: Java 25 kur
         uses: actions/setup-java@v5
         with:
